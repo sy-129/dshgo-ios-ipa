@@ -1,0 +1,114 @@
+name: build-unsigned-ipa
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - '主要的'
+    paths:
+      - 'trigger/**'
+      - '.github/workflows/build.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 45
+
+    steps:
+      - name: Clone upstream source
+        run: |
+          set -e
+          git clone --depth 1 https://github.com/2466707195/DSHGo-iOS.git src
+          ls -la src
+
+      - name: Toolchain versions
+        run: |
+          xcodebuild -version
+          sw_vers
+          python3 --version
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: src
+        run: |
+          set -e
+          xcodegen generate
+          ls -d *.xcodeproj
+
+      - name: Detect project and scheme
+        working-directory: src
+        run: |
+          set -e
+          PROJ=$(ls -d *.xcodeproj | head -1)
+          echo "PROJ=$PROJ" >> "$GITHUB_ENV"
+          echo "project: $PROJ"
+          xcodebuild -list -project "$PROJ"
+          SCHEME=$(xcodebuild -list -project "$PROJ" -json \
+            | python3 -c "import sys,json;d=json.load(sys.stdin)['project'];s=d.get('schemes') or [t['name'] for t in d.get('targets',[])];print(s[0])")
+          echo "SCHEME=$SCHEME" >> "$GITHUB_ENV"
+          echo "scheme: $SCHEME"
+
+      - name: Build unsigned
+        working-directory: src
+        run: |
+          set -o pipefail
+          xcodebuild \
+            -project "$PROJ" \
+            -scheme "$SCHEME" \
+            -sdk iphoneos \
+            -configuration Release \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            DEVELOPMENT_TEAM="" \
+            build
+
+      - name: Package IPA
+        working-directory: src
+        run: |
+          set -e
+          APP=$(find build/Build/Products/Release-iphoneos -maxdepth 1 -name "*.app" | head -1)
+          if [ -z "$APP" ]; then echo "no .app produced"; exit 1; fi
+          echo "app: $APP"
+          mkdir -p out/Payload
+          cp -R "$APP" out/Payload/
+          cd out
+          zip -qry DSHGo-unsigned.ipa Payload
+          ls -la
+          du -h DSHGo-unsigned.ipa
+          shasum -a 256 DSHGo-unsigned.ipa
+
+      - name: Verify IPA structure
+        working-directory: src
+        run: |
+          unzip -l out/DSHGo-unsigned.ipa | head -30
+          unzip -l out/DSHGo-unsigned.ipa | grep -q "Payload/.*\.app/Info.plist" && echo "IPA structure OK"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: DSHGo-unsigned-ipa
+          path: src/out/DSHGo-unsigned.ipa
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          cd src/out
+          TAG="v$(date -u +%Y%m%d-%H%M%S)"
+          SHA=$(shasum -a 256 DSHGo-unsigned.ipa | awk '{print $1}')
+          gh release create "$TAG" \
+            --repo "${{ github.repository }}" \
+            --title "DSHGo unsigned IPA $TAG" \
+            --notes "自动构建自 2466707195/DSHGo-iOS 最新 main。未签名，需自行签名安装（Sideloadly / AltStore，免费 Apple ID 7 天）。SHA-256: $SHA" \
+            DSHGo-unsigned.ipa
